@@ -1,42 +1,62 @@
-name: release
+name: build
+
+# 只有两种触发：手动点按钮，或推 main 时自动跑一次
+# 不涉及任何 git tag、不建 Release、不推 Docker 镜像、不需要任何 Secret
 on:
-  push:
-    tags: ["v*"]
-  # 手动触发：Actions 页面会出现 "Run workflow" 按钮，勾选后可选择是否创建 Release
   workflow_dispatch:
-    inputs:
-      version:
-        description: "版本号，例如 0.3.16（留空则用 dev-<短提交号>）；只有发布 tag 时才建 Release"
-        required: false
-        default: ""
+  push:
+    branches: [main]
 
 permissions:
-  contents: write # 创建 Release 需要
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  # ① 前端静态导出（一次），产物给交叉编译各平台复用
+  # ① 前端静态导出（一次），产物给下面五个平台复用
   frontend:
+    name: 前端静态导出
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
+
+      - name: npm ci
         working-directory: web
-      - run: npm run build:static
+        env:
+          HUSKY: "0"
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建静态资源（NEXT_EXPORT=1）
         working-directory: web
+        run: npm run build:static
+
+      - name: 校验导出结果
+        run: |
+          set -euo pipefail
+          test -f web/out/index.html
+          echo "导出文件数：$(find web/out -type f | wc -l)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/out
+          retention-days: 3
 
   # ② 五平台交叉编译（内嵌前端）+ 打 zip
   binaries:
+    name: 编译 ${{ matrix.goos }}/${{ matrix.goarch }}
     needs: frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -48,111 +68,50 @@ jobs:
           - { goos: windows, goarch: amd64 }
     steps:
       - uses: actions/checkout@v4
+
+      # 版本号直接读 go.mod，不依赖 tag
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
+
       - uses: actions/download-artifact@v4
         with:
           name: web-dist
           path: server/webui/dist
-      - name: 解析版本号
-        id: ver
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            v="${{ inputs.version }}"
-            [ -n "$v" ] || v="dev-${GITHUB_SHA:0:7}"
-          else
-            v="${GITHUB_REF_NAME}"
-          fi
-          v="${v#v}"
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "本次版本：$v"
-      - name: Build and package with build.sh
+
+      - name: 编译并打包
         env:
           ARTEX_TARGET_OS: ${{ matrix.goos }}
           ARTEX_TARGET_ARCH: ${{ matrix.goarch }}
-          ARTEX_BUILD_VERSION: ${{ steps.ver.outputs.version }}
+          ARTEX_BUILD_VERSION: dev-${{ github.run_number }}
           ARTEX_SKIP_FRONTEND: "1"
           ARTEX_SKIP_NPM_CI: "1"
-          # UPX 自解压 ELF 在部分 Linux 内核、虚拟化和安全策略下会崩溃。
-          # Release 使用 Go linker 裁剪和 zip 压缩，优先保证可移植性。
+          # UPX 压缩的 Linux 二进制在部分内核/虚拟化下会启动崩溃，关掉
           ARTEX_COMPRESS: "0"
           ARTEX_PACKAGE: "1"
           ARTEX_PACKAGE_DIR: dist
         run: |
+          set -euo pipefail
           chmod +x build.sh
           ./build.sh --target "${ARTEX_TARGET_OS}/${ARTEX_TARGET_ARCH}"
-      - name: Smoke test Linux amd64 binary
+
+      - name: 冒烟测试（Linux amd64）
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
-        run: dist/artex-linux-amd64/artex -h
+        run: |
+          set -euo pipefail
+          dist/artex-linux-amd64/artex -h > /dev/null
+          echo "二进制可执行，OK"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: artex-${{ matrix.goos }}-${{ matrix.goarch }}
           path: "dist/*.zip"
-      # Linux 生二进制单独上传，供 docker job 复用（免在镜像里重编前端+Go）
-      - if: matrix.goos == 'linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: bin-linux-${{ matrix.goarch }}
-          path: dist/artex-linux-${{ matrix.goarch }}/artex
+          if-no-files-found: error
+          retention-days: 14
 
-  # ③ 汇总所有 zip → 创建 GitHub Release（只在推 v* 标签时执行）
-  release:
-    needs: binaries
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: pkg-*
-          merge-multiple: true
-          path: dist
-      - name: Generate checksums
-        working-directory: dist
-        run: sha256sum *.zip > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.zip
-            dist/SHA256SUMS
-          generate_release_notes: true
-
-  # ④ 多架构镜像 → 推 Docker Hub（只在推标签、且配好了 secrets 时执行）
-  docker:
-    needs: binaries
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && secrets.DOCKERHUB_USERNAME != ''
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4 # 取 Dockerfile 与 skills/
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-linux-amd64
-          path: dist/amd64
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-linux-arm64
-          path: dist/arm64
-      - uses: actions/setup-qemu-action@v3
-      - uses: actions/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
-        id: meta
-        with:
-          images: autumn27/artex
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: 写运行摘要
+        run: |
+          f=$(basename "$(ls dist/*.zip)")
+          echo "- \`$f\`（$(du -h "dist/$f" | cut -f1)）" >> "$GITHUB_STEP_SUMMARY"
